@@ -62,11 +62,12 @@ export interface CommandResult {
 
 const [worldState, setWorldState] = createSignal<WorldState | null>(null);
 const [lastCommandResult, setLastCommandResult] = createSignal<CommandResult | null>(null);
+const [needCharacter, setNeedCharacter] = createSignal(false);
 let ws: WebSocket | null = null;
 let currentToken: string | null = null;
 let nextRequestId = 1;
 
-export { worldState, lastCommandResult };
+export { worldState, lastCommandResult, needCharacter };
 
 function isWorldStatePayload(data: unknown): data is WorldState {
   if (!data || typeof data !== 'object') return false;
@@ -76,10 +77,15 @@ function isWorldStatePayload(data: unknown): data is WorldState {
 
 export function connectWebSocket(token: string, onAuthFailed?: () => void) {
   currentToken = token;
+  setNeedCharacter(false);
 
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const host = window.location.hostname;
-  const port = '8081';
+  
+  // Use VITE_BACKEND_PORT if defined (for dev), otherwise use current port (for prod)
+  const envPort = import.meta.env.VITE_BACKEND_PORT;
+  const port = envPort || window.location.port || '8081';
+  
   const wsUrl = `${protocol}//${host}:${port}/ws`;
 
   sessionStorage.removeItem('myUnitId');
@@ -95,6 +101,12 @@ export function connectWebSocket(token: string, onAuthFailed?: () => void) {
 
       if (data.type === 'auth_ok') {
         sessionStorage.setItem('myUnitId', data.unit_id);
+        setNeedCharacter(false);
+        return;
+      }
+
+      if (data.type === 'need_character') {
+        setNeedCharacter(true);
         return;
       }
 
@@ -133,6 +145,13 @@ export function connectWebSocket(token: string, onAuthFailed?: () => void) {
 export function sendCommand(command: string, unitId: string) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     const payload = { type: 'command', request_id: `cmd-${nextRequestId++}`, command, unit_id: unitId };
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+export function createCharacter(model: string) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    const payload = { type: 'create_character', model };
     ws.send(JSON.stringify(payload));
   }
 }

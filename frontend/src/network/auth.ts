@@ -1,6 +1,8 @@
 // Authentication utilities for guest and user login
 
-const API_BASE = `${window.location.protocol}//${window.location.hostname}:8081`;
+const envPort = import.meta.env.VITE_BACKEND_PORT;
+const port = envPort || window.location.port || '8081';
+const API_BASE = `${window.location.protocol}//${window.location.hostname}${port ? `:${port}` : ''}`;
 
 export interface AuthResponse {
   token: string;

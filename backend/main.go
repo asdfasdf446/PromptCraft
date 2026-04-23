@@ -26,6 +26,7 @@ type ClientSession struct {
 	UnitID string
 	UID    string // JWT uid claim
 	Role   string // "guest" | "user"
+	Name   string
 }
 
 var (
@@ -35,13 +36,14 @@ var (
 		},
 	}
 
-	world       = game.NewWorld()
-	clients     = make(map[*websocket.Conn]*ClientSession)
-	mu          sync.Mutex
-	sqliteDB    *sql.DB
-	rdb         *redis.Client
-	jwtSecret   []byte
-	debugLogger *log.Logger
+	world         = game.NewWorld()
+	clients       = make(map[*websocket.Conn]*ClientSession)
+	activeUsers   = make(map[string]*websocket.Conn)
+	mu            sync.Mutex
+	sqliteDB      *sql.DB
+	rdb           *redis.Client
+	jwtSecret     []byte
+	debugLogger   *log.Logger
 )
 
 type ClientCommand struct {
@@ -49,6 +51,7 @@ type ClientCommand struct {
 	RequestID string `json:"request_id,omitempty"`
 	Command   string `json:"command"`
 	UnitID    string `json:"unit_id"`
+	Model     string `json:"model,omitempty"`
 }
 
 type CommandResult struct {
@@ -72,14 +75,18 @@ type TileState struct {
 
 type UnitState struct {
 	ID          string   `json:"id"`
+	OwnerUID    string   `json:"owner_uid,omitempty"`
+	Role        string   `json:"role,omitempty"`
 	Kind        string   `json:"kind"`
 	GridX       int      `json:"grid_x"`
 	GridY       int      `json:"grid_y"`
 	StackLevel  int      `json:"stack_level"`
 	HP          int      `json:"hp"`
 	Qi          int      `json:"qi,omitempty"`
+	Satiety     int      `json:"satiety,omitempty"`
 	Name        string   `json:"name"`
 	Model       string   `json:"model"`
+	Online      bool     `json:"online,omitempty"`
 	ActionQueue []string `json:"action_queue"`
 }
 
@@ -153,6 +160,78 @@ func buildCommandResult(cmd ClientCommand, unitID string, status string, code st
 	}
 }
 
+func buildPlayerIdentity(claims *auth.Claims) (string, string) {
+	if claims.Role == "guest" {
+		return claims.UID, "Guest"
+	}
+	user, err := dbpkg.GetUserByID(sqliteDB, claims.UID)
+	if err != nil {
+		return claims.UID, "User-" + claims.UID[:8]
+	}
+	return user.Username, user.Username
+}
+
+func spawnOrRestoreUnit(claims *auth.Claims) (*game.Unit, string, error) {
+	accountID, displayName := buildPlayerIdentity(claims)
+	if claims.Role == "guest" {
+		unitID := uuid.New().String()
+		unit, err := world.SpawnUnit(unitID, claims.UID, claims.Role, displayName)
+		return unit, accountID, err
+	}
+
+	snapshot, err := dbpkg.GetSnapshotByUserID(sqliteDB, claims.UID)
+	if err == nil {
+		// If the registered character is dead, trigger recreation.
+		if snapshot.HP <= 0 {
+			return nil, accountID, nil
+		}
+
+		unit := &game.Unit{
+			ID:          snapshot.UnitID,
+			OwnerUID:    claims.UID,
+			Role:        snapshot.Role,
+			Kind:        game.UnitKind(snapshot.Kind),
+			Name:        snapshot.Name,
+			Model:       snapshot.Model,
+			GridX:       snapshot.GridX,
+			GridY:       snapshot.GridY,
+			StackLevel:  snapshot.StackLevel,
+			HP:          snapshot.HP,
+			Qi:          snapshot.Qi,
+			Satiety:     snapshot.Satiety,
+			Attack:      snapshot.Attack,
+			Online:      true,
+			ActionQueue: []string{},
+		}
+		// In case they were already in the world map (offline state), clean up.
+		world.RemoveUnit(unit.ID)
+		if err := world.PlaceExistingPlayer(unit); err != nil {
+			return nil, "", err
+		}
+		return unit, accountID, nil
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return nil, "", err
+	}
+
+	// No snapshot exists, trigger recreation.
+	return nil, accountID, nil
+}
+
+func markUserOffline(unitID string) {
+	world.MarkOffline(unitID)
+	unit := world.GetUnit(unitID)
+	if unit == nil {
+		return
+	}
+	if err := dbpkg.UpsertSnapshot(sqliteDB, unit.OwnerUID, unit); err != nil {
+		log.Printf("Snapshot save failed for user %s: %v\n", unit.OwnerUID, err)
+	}
+	if err := store.WriteUnit(rdb, unit, unit.OwnerUID, unit.Role); err != nil {
+		log.Printf("Redis sync failed for unit %s: %v\n", unit.ID, err)
+	}
+}
+
 func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -176,36 +255,63 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, err := auth.ValidateClaims(authMsg["token"], jwtSecret)
-	if err != nil {
-		conn.WriteJSON(map[string]string{"type": "error", "code": "auth_failed", "message": "invalid token"})
-		return
-	}
+		claims, err := auth.ValidateClaims(authMsg["token"], jwtSecret)
+		if err != nil {
+			conn.WriteJSON(map[string]string{"type": "error", "code": "auth_failed", "message": "invalid token"})
+			return
+		}
 
-	// Spawn unit for this player
-	unitID := uuid.New().String()
-	playerName := "Player-" + unitID[:8]
-	unit, err := world.SpawnUnit(unitID, playerName)
-	if err != nil {
-		log.Println("Spawn error:", err)
-		conn.WriteJSON(map[string]string{"error": err.Error()})
-		return
-	}
+		if claims.Role == "user" {
+			mu.Lock()
+			if existingConn, ok := activeUsers[claims.UID]; ok && existingConn != conn {
+				mu.Unlock()
+				conn.WriteJSON(map[string]string{"type": "error", "code": "duplicate_login", "message": "user already connected"})
+				return
+			}
+			mu.Unlock()
+		}
 
-	session := &ClientSession{UnitID: unitID, UID: claims.UID, Role: claims.Role}
-	mu.Lock()
-	clients[conn] = session
-	mu.Unlock()
+		unit, accountID, err := spawnOrRestoreUnit(claims)
+		if err != nil {
+			log.Println("Spawn error:", err)
+			conn.WriteJSON(map[string]string{"error": err.Error()})
+			return
+		}
 
-	// Sync initial state to Redis
-	if err := store.WriteUnit(rdb, unit, claims.UID, claims.Role); err != nil {
-		log.Printf("Redis sync failed for unit %s: %v\n", unit.ID, err)
-	}
+		var unitID string
+		if unit != nil {
+			unitID = unit.ID
+		}
+		playerName := accountID
 
-	log.Printf("Player %s (%s) spawned at (%d, %d, %d)\n", playerName, claims.Role, unit.GridX, unit.GridY, unit.StackLevel)
+		session := &ClientSession{UnitID: unitID, UID: claims.UID, Role: claims.Role, Name: playerName}
+		mu.Lock()
+		clients[conn] = session
+		if claims.Role == "user" {
+			activeUsers[claims.UID] = conn
+		}
+		mu.Unlock()
 
-	// Notify client of their unit ID
-	conn.WriteJSON(map[string]string{"type": "auth_ok", "unit_id": unitID})
+		if unit != nil {
+			// Sync initial state to Redis
+			if err := store.WriteUnit(rdb, unit, claims.UID, claims.Role); err != nil {
+				log.Printf("Redis sync failed for unit %s: %v\n", unit.ID, err)
+			}
+
+			if claims.Role == "user" {
+				if err := dbpkg.UpsertSnapshot(sqliteDB, claims.UID, unit); err != nil {
+					log.Printf("Snapshot save failed for user %s: %v\n", claims.UID, err)
+				}
+			}
+
+			log.Printf("Player %s (%s) active at (%d, %d, %d)\n", playerName, claims.Role, unit.GridX, unit.GridY, unit.StackLevel)
+
+			// Notify client of their unit ID
+			conn.WriteJSON(map[string]string{"type": "auth_ok", "unit_id": unitID})
+		} else {
+			// Notify client they need to create a character
+			conn.WriteJSON(map[string]string{"type": "need_character"})
+		}
 
 	// Send initial state
 	broadcastWorldState()
@@ -219,9 +325,67 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
+		// Handle synchronous query_state
+		if cmd.Type == "query_state" || (cmd.Type == "command" && cmd.Command == "query_state") {
+			targetID := cmd.UnitID
+			if targetID == "" {
+				targetID = unitID
+			}
+			targetUnit := world.GetUnit(targetID)
+			if targetUnit == nil {
+				conn.WriteJSON(map[string]string{"type": "error", "message": "target unit not found"})
+				continue
+			}
+			conn.WriteJSON(map[string]interface{}{
+				"type":         "query_result",
+				"request_id":   cmd.RequestID,
+				"id":           targetUnit.ID,
+				"hp":           targetUnit.HP,
+				"qi":           targetUnit.Qi,
+				"satiety":      targetUnit.Satiety,
+				"grid_x":       targetUnit.GridX,
+				"grid_y":       targetUnit.GridY,
+				"stack_level":  targetUnit.StackLevel,
+				"online":       targetUnit.Online,
+			})
+			continue
+		}
+
+		// Handle character creation
+		if cmd.Type == "create_character" {
+			if unitID != "" {
+				conn.WriteJSON(map[string]string{"type": "error", "message": "character already exists"})
+				continue
+			}
+			if cmd.Model == "" {
+				conn.WriteJSON(map[string]string{"type": "error", "message": "model required for character creation"})
+				continue
+			}
+			newUnit, err := world.CreateCharacter(uuid.New().String(), claims.UID, claims.Role, playerName, cmd.Model)
+			if err != nil {
+				conn.WriteJSON(map[string]string{"type": "error", "message": err.Error()})
+				continue
+			}
+			unitID = newUnit.ID
+			session.UnitID = unitID
+			mu.Lock()
+			clients[conn] = session
+			mu.Unlock()
+
+			// Notify client of their new unit ID
+			conn.WriteJSON(map[string]string{"type": "auth_ok", "unit_id": unitID})
+			broadcastWorldState()
+			continue
+		}
+
 		if cmd.Type != "" && cmd.Type != "command" {
 			debugLog("command rejected request_id=%s code=malformed_message reason=unsupported_message_type player=%s", cmd.RequestID, playerName)
 			writeCommandResult(conn, buildCommandResult(cmd, unitID, "rejected", "malformed_message", "unsupported message type", 0, game.MaxActionQueueLength))
+			continue
+		}
+
+		if unitID == "" {
+			writeCommandResult(conn, buildCommandResult(cmd, unitID, "rejected", "need_character", "you must create a character first", 0, game.MaxActionQueueLength))
 			continue
 		}
 
@@ -264,24 +428,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Cleanup
 	mu.Lock()
 	delete(clients, conn)
+	if session.Role == "user" {
+		delete(activeUsers, session.UID)
+	}
 	mu.Unlock()
 
-	// Capture snapshot before removing from world
-	snapshot := world.Units[unitID]
-
-	world.RemoveUnit(unitID)
-
-	// Role-based cleanup
 	switch session.Role {
 	case "guest":
+		world.RemoveUnit(unitID)
 		store.DeleteUnit(rdb, unitID)
 	case "user":
-		go func() {
-			if err := dbpkg.UpsertSnapshot(sqliteDB, session.UID, snapshot); err != nil {
-				log.Printf("Snapshot save failed for user %s: %v\n", session.UID, err)
-			}
-			store.DeleteUnit(rdb, unitID)
-		}()
+		markUserOffline(unitID)
 	}
 
 	broadcastWorldState()
@@ -332,6 +489,8 @@ func broadcastWorldState() {
 	for _, unit := range world.Units {
 		unitState := UnitState{
 			ID:          unit.ID,
+			OwnerUID:    unit.OwnerUID,
+			Role:        unit.Role,
 			Kind:        string(unit.Kind),
 			GridX:       unit.GridX,
 			GridY:       unit.GridY,
@@ -343,6 +502,8 @@ func broadcastWorldState() {
 		}
 		if unit.Kind == game.UnitKindPlayer {
 			unitState.Qi = unit.Qi
+			unitState.Satiety = unit.Satiety
+			unitState.Online = unit.Online
 		}
 		state.Units = append(state.Units, unitState)
 	}
@@ -421,7 +582,11 @@ func main() {
 
 	serverAddr := os.Getenv("SERVER_ADDR")
 	if serverAddr == "" {
-		serverAddr = "0.0.0.0:8081"
+		port := os.Getenv("PORT")
+		if port == "" {
+			port = "8081"
+		}
+		serverAddr = "0.0.0.0:" + port
 	}
 
 	log.Printf("Server starting on %s", serverAddr)
