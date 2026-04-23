@@ -2,7 +2,7 @@ package main
 
 import (
 	"database/sql"
-	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -27,6 +27,13 @@ type ClientSession struct {
 	UID    string // JWT uid claim
 	Role   string // "guest" | "user"
 	Name   string
+	mu     sync.Mutex
+}
+
+func (s *ClientSession) WriteJSON(conn *websocket.Conn, v interface{}) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return conn.WriteJSON(v)
 }
 
 var (
@@ -118,8 +125,8 @@ type ServerWorldState struct {
 	Deaths  []DeathEvent  `json:"deaths,omitempty"`
 }
 
-func writeCommandResult(conn *websocket.Conn, result CommandResult) {
-	if err := conn.WriteJSON(result); err != nil {
+func writeCommandResult(session *ClientSession, conn *websocket.Conn, result CommandResult) {
+	if err := session.WriteJSON(conn, result); err != nil {
 		log.Println("Command result write error:", err)
 	}
 }
@@ -307,10 +314,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			log.Printf("Player %s (%s) active at (%d, %d, %d)\n", playerName, claims.Role, unit.GridX, unit.GridY, unit.StackLevel)
 
 			// Notify client of their unit ID
-			conn.WriteJSON(map[string]string{"type": "auth_ok", "unit_id": unitID})
+			session.WriteJSON(conn, map[string]string{"type": "auth_ok", "unit_id": unitID})
 		} else {
 			// Notify client they need to create a character
-			conn.WriteJSON(map[string]string{"type": "need_character"})
+			session.WriteJSON(conn, map[string]string{"type": "need_character"})
 		}
 
 	// Send initial state
@@ -325,6 +332,17 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
+		// Handle synchronous query_world
+		if cmd.Type == "query_world" || (cmd.Type == "command" && cmd.Command == "query_world") {
+			grid := world.QueryWorld()
+			session.WriteJSON(conn, map[string]interface{}{
+				"type":       "query_world_result",
+				"request_id": cmd.RequestID,
+				"grid":       grid,
+			})
+			continue
+		}
+
 		// Handle synchronous query_state
 		if cmd.Type == "query_state" || (cmd.Type == "command" && cmd.Command == "query_state") {
 			targetID := cmd.UnitID
@@ -333,10 +351,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 			targetUnit := world.GetUnit(targetID)
 			if targetUnit == nil {
-				conn.WriteJSON(map[string]string{"type": "error", "message": "target unit not found"})
+				session.WriteJSON(conn, map[string]string{"type": "error", "message": "target unit not found"})
 				continue
 			}
-			conn.WriteJSON(map[string]interface{}{
+			session.WriteJSON(conn, map[string]interface{}{
 				"type":         "query_result",
 				"request_id":   cmd.RequestID,
 				"id":           targetUnit.ID,
@@ -354,16 +372,16 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		// Handle character creation
 		if cmd.Type == "create_character" {
 			if unitID != "" {
-				conn.WriteJSON(map[string]string{"type": "error", "message": "character already exists"})
+				session.WriteJSON(conn, map[string]string{"type": "error", "message": "character already exists"})
 				continue
 			}
 			if cmd.Model == "" {
-				conn.WriteJSON(map[string]string{"type": "error", "message": "model required for character creation"})
+				session.WriteJSON(conn, map[string]string{"type": "error", "message": "model required for character creation"})
 				continue
 			}
 			newUnit, err := world.CreateCharacter(uuid.New().String(), claims.UID, claims.Role, playerName, cmd.Model)
 			if err != nil {
-				conn.WriteJSON(map[string]string{"type": "error", "message": err.Error()})
+				session.WriteJSON(conn, map[string]string{"type": "error", "message": err.Error()})
 				continue
 			}
 			unitID = newUnit.ID
@@ -373,32 +391,32 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			mu.Unlock()
 
 			// Notify client of their new unit ID
-			conn.WriteJSON(map[string]string{"type": "auth_ok", "unit_id": unitID})
+			session.WriteJSON(conn, map[string]string{"type": "auth_ok", "unit_id": unitID})
 			broadcastWorldState()
 			continue
 		}
 
 		if cmd.Type != "" && cmd.Type != "command" {
 			debugLog("command rejected request_id=%s code=malformed_message reason=unsupported_message_type player=%s", cmd.RequestID, playerName)
-			writeCommandResult(conn, buildCommandResult(cmd, unitID, "rejected", "malformed_message", "unsupported message type", 0, game.MaxActionQueueLength))
+			writeCommandResult(session, conn, buildCommandResult(cmd, unitID, "rejected", "malformed_message", "unsupported message type", 0, game.MaxActionQueueLength))
 			continue
 		}
 
 		if unitID == "" {
-			writeCommandResult(conn, buildCommandResult(cmd, unitID, "rejected", "need_character", "you must create a character first", 0, game.MaxActionQueueLength))
+			writeCommandResult(session, conn, buildCommandResult(cmd, unitID, "rejected", "need_character", "you must create a character first", 0, game.MaxActionQueueLength))
 			continue
 		}
 
 		if cmd.Command == "" || cmd.UnitID == "" {
 			debugLog("command rejected request_id=%s code=malformed_message reason=missing_fields player=%s", cmd.RequestID, playerName)
-			writeCommandResult(conn, buildCommandResult(cmd, unitID, "rejected", "malformed_message", "command and unit_id are required", 0, game.MaxActionQueueLength))
+			writeCommandResult(session, conn, buildCommandResult(cmd, unitID, "rejected", "malformed_message", "command and unit_id are required", 0, game.MaxActionQueueLength))
 			continue
 		}
 
 		// Validate unit ownership
 		if cmd.UnitID != unitID {
 			debugLog("command rejected request_id=%s code=unit_mismatch player=%s unit_id=%s session_unit_id=%s", cmd.RequestID, playerName, cmd.UnitID, unitID)
-			writeCommandResult(conn, buildCommandResult(cmd, unitID, "rejected", "unit_mismatch", "unit_id does not belong to this connection", 0, game.MaxActionQueueLength))
+			writeCommandResult(session, conn, buildCommandResult(cmd, unitID, "rejected", "unit_mismatch", "unit_id does not belong to this connection", 0, game.MaxActionQueueLength))
 			continue
 		}
 
@@ -407,7 +425,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if result.Accepted {
 			log.Printf("Player %s queued command: %s\n", playerName, cmd.Command)
 			debugLog("command accepted request_id=%s player=%s unit_id=%s command=%s queue_length=%d queue_limit=%d", cmd.RequestID, playerName, unitID, cmd.Command, result.QueueLength, result.QueueLimit)
-			writeCommandResult(conn, buildCommandResult(cmd, unitID, "accepted", string(result.Code), "command queued", result.QueueLength, result.QueueLimit))
+			writeCommandResult(session, conn, buildCommandResult(cmd, unitID, "accepted", string(result.Code), "command queued", result.QueueLength, result.QueueLimit))
 			// Broadcast updated state immediately so UI reflects the queue
 			broadcastWorldState()
 		} else {
@@ -421,7 +439,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				message = "unit not found"
 			}
 			debugLog("command rejected request_id=%s player=%s unit_id=%s command=%s code=%s queue_length=%d queue_limit=%d", cmd.RequestID, playerName, unitID, cmd.Command, result.Code, result.QueueLength, result.QueueLimit)
-			writeCommandResult(conn, buildCommandResult(cmd, unitID, "rejected", string(result.Code), message, result.QueueLength, result.QueueLimit))
+			writeCommandResult(session, conn, buildCommandResult(cmd, unitID, "rejected", string(result.Code), message, result.QueueLength, result.QueueLimit))
 		}
 	}
 
@@ -508,10 +526,8 @@ func broadcastWorldState() {
 		state.Units = append(state.Units, unitState)
 	}
 
-	data, _ := json.Marshal(state)
-
-	for conn := range clients {
-		err := conn.WriteMessage(websocket.TextMessage, data)
+	for conn, session := range clients {
+		err := session.WriteJSON(conn, state)
 		if err != nil {
 			log.Println("Broadcast error:", err)
 			conn.Close()
@@ -579,6 +595,13 @@ func main() {
 
 	// WebSocket endpoint
 	http.HandleFunc("/ws", handleWebSocket)
+
+	// World Export endpoint
+	http.HandleFunc("/world/export", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/csv")
+		w.Header().Set("Content-Disposition", "attachment;filename=world_state.csv")
+		fmt.Fprint(w, world.GetWorldCSV())
+	})
 
 	serverAddr := os.Getenv("SERVER_ADDR")
 	if serverAddr == "" {

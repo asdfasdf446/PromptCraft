@@ -7,7 +7,7 @@ const (
 	MaxQi             = 10
 	InitialSatiety    = 10
 	MaxSatiety        = 10
-	BiteSatietyGain   = 5
+	BiteSatietyGain   = 10
 	NaturalSatietyCost = 1
 )
 

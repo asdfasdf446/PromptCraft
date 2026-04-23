@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,7 +16,7 @@ const (
 	MaxPlayers           = 10
 	MaxStackLevels       = 2
 	ObstacleHP           = 1000
-	FoodGrowthInterval   = 100
+	FoodGrowthInterval   = 50
 	PlayerStackYOffset   = 1
 )
 
@@ -130,7 +131,7 @@ func (w *World) initializeTiles() {
 			switch {
 			case roll == 0:
 				kind = TileKindObstacle
-			case roll <= 2:
+			case roll <= 4:
 				kind = TileKindFertile
 			}
 
@@ -143,7 +144,7 @@ func (w *World) initializeTiles() {
 				w.placeUnit(top, x, y, 1)
 				continue
 			}
-			if kind == TileKindFertile && w.rng.Intn(2) == 1 {
+			if kind == TileKindFertile {
 				food := NewFoodUnit(uuid.NewString(), x, y, 0, foodModels[w.rng.Intn(len(foodModels))])
 				w.placeUnit(food, x, y, 0)
 			}
@@ -278,6 +279,62 @@ func (w *World) processCarryPhase() {
 			TargetX: targetX, TargetY: targetY, Success: success, Text: parsed.Text, Message: message,
 		})
 	}
+}
+
+type SimplifiedTile struct {
+	Kind      string `json:"kind"`
+	UnitCount int    `json:"unit_count"`
+}
+
+func (w *World) QueryWorld() [GridSize][GridSize]SimplifiedTile {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	var result [GridSize][GridSize]SimplifiedTile
+	for x := 0; x < GridSize; x++ {
+		for y := 0; y < GridSize; y++ {
+			count := 0
+			for l := 0; l < MaxStackLevels; l++ {
+				if w.Stacks[x][y][l] != nil {
+					count++
+				}
+			}
+			result[x][y] = SimplifiedTile{
+				Kind:      string(w.Tiles[x][y].Kind),
+				UnitCount: count,
+			}
+		}
+	}
+	return result
+}
+
+func (w *World) GetWorldCSV() string {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	var sb strings.Builder
+	sb.WriteString("x,y,tile_kind,units\n")
+
+	for y := 0; y < GridSize; y++ {
+		for x := 0; x < GridSize; x++ {
+			tile := w.Tiles[x][y]
+			unitsAtTile := ""
+			for level := 0; level < MaxStackLevels; level++ {
+				u := w.Stacks[x][y][level]
+				if u != nil {
+					if unitsAtTile != "" {
+						unitsAtTile += "|"
+					}
+					unitsAtTile += fmt.Sprintf("%s:%s", u.Kind, u.ID)
+				}
+			}
+			if unitsAtTile == "" {
+				unitsAtTile = "none"
+			}
+			sb.WriteString(fmt.Sprintf("%d,%d,%s,%s\n", x, y, tile.Kind, unitsAtTile))
+		}
+	}
+	return sb.String()
 }
 
 func (w *World) normalizeTile(x, y int) {
@@ -478,8 +535,8 @@ func (w *World) processSurvivalPhase() {
 			continue
 		}
 
-		// Natural Satiety Consumption
-		if unit.Satiety > 0 {
+		// Natural Satiety Consumption: 1 per 2 ticks
+		if w.Tick%2 == 0 && unit.Satiety > 0 {
 			unit.Satiety -= NaturalSatietyCost
 			if unit.Satiety < 0 {
 				unit.Satiety = 0
@@ -709,6 +766,7 @@ func (w *World) processAttackPhase() {
 		if unit.Satiety > MaxSatiety {
 			unit.Satiety = MaxSatiety
 		}
+		log.Printf("Unit %s hit %s (%s). Satiety now %d\n", unit.Name, target.ID, target.Kind, unit.Satiety)
 
 		w.LastActions = append(w.LastActions, ActionEvent{
 			UnitID: unit.ID, Action: parsed.Kind, X: unit.GridX, Y: unit.GridY, StackLevel: unit.StackLevel,
