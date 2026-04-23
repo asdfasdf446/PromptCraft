@@ -355,7 +355,7 @@ export default function BabylonScene(props: Props) {
     if (!record.labelPlane) {
       record.labelPlane = MeshBuilder.CreatePlane(`label_${unit.id}`, { width: 3, height: 1 }, scene);
       record.labelPlane.parent = record.root;
-      record.labelPlane.position = new Vector3(0, 3.5, 0);
+      record.labelPlane.position = new Vector3(0, 8, 0); // Account for 0.5 scaling
       record.labelPlane.billboardMode = Mesh.BILLBOARDMODE_ALL;
       record.labelTexture = new DynamicTexture(`labelTex_${unit.id}`, { width: 512, height: 128 }, scene);
       const mat = new StandardMaterial(`labelMat_${unit.id}`, scene);
@@ -390,7 +390,7 @@ export default function BabylonScene(props: Props) {
     if (!record.bubblePlane) {
       record.bubblePlane = MeshBuilder.CreatePlane(`bubble_${record.unitId}`, { width: 4, height: 1.5 }, scene);
       record.bubblePlane.parent = record.root;
-      record.bubblePlane.position = new Vector3(0, 5, 0);
+      record.bubblePlane.position = new Vector3(0, 11, 0); // Effective Y = 5.5
       record.bubblePlane.billboardMode = Mesh.BILLBOARDMODE_ALL;
       record.bubbleTexture = new DynamicTexture(`bubbleTex_${record.unitId}`, { width: 512, height: 192 }, scene);
       const mat = new StandardMaterial(`bubbleMat_${record.unitId}`, scene);
@@ -406,25 +406,28 @@ export default function BabylonScene(props: Props) {
 
     const ctx = record.bubbleTexture!.getContext();
     ctx.clearRect(0, 0, 512, 192);
-    
+
     ctx.fillStyle = 'white';
+    ctx.beginPath();
     ctx.roundRect(10, 10, 492, 172, 30);
     ctx.fill();
     ctx.strokeStyle = '#334155';
     ctx.lineWidth = 4;
     ctx.stroke();
 
-    ctx.font = 'bold 32px monospace';
+    ctx.font = 'bold 36px "Courier New", monospace';
     ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
     ctx.fillStyle = '#1e293b';
-    ctx.fillText(text || '...', 256, 70);
 
-    ctx.font = 'italic 28px monospace';
+    const displayMain = (text || '').trim() || '...';
+    ctx.fillText(displayMain, 256, 70);
+
+    ctx.font = 'italic 28px "Courier New", monospace';
     ctx.fillStyle = '#64748b';
     ctx.fillText(`[${message}]`, 256, 130);
     record.bubbleTexture!.update();
   };
-
   const createUnitRecord = (unit: UnitState, root: AbstractMesh, animationGroups: AnimationGroup[] = []) => {
     const descendants = root.getChildMeshes();
     setMeshNameRecursive(root, unit.id);
