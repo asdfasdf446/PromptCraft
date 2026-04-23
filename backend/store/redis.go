@@ -29,12 +29,14 @@ func WriteUnit(rdb *redis.Client, unit *game.Unit, uid, role string) error {
 	 err := rdb.HSet(ctx, key, map[string]interface{}{
 		"hp":          unit.HP,
 		"qi":          unit.Qi,
+		"satiety":     unit.Satiety,
 		"grid_x":      unit.GridX,
 		"grid_y":      unit.GridY,
 		"stack_level": unit.StackLevel,
 		"kind":        unit.Kind,
 		"model":       unit.Model,
 		"name":        unit.Name,
+		"online":      unit.Online,
 		"uid":         uid,
 		"role":        role,
 	}).Err()
