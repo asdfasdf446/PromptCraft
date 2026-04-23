@@ -6,7 +6,8 @@ import SystemClock from './ui/SystemClock';
 import PlayerStatusPanel from './ui/PlayerStatusPanel';
 import DebugBar from './ui/DebugBar';
 import LoginScreen from './ui/LoginScreen';
-import { connectWebSocket, sendCommand, worldState, lastCommandResult } from './network/WebSocketClient';
+import CreateCharacterScreen from './ui/CreateCharacterScreen';
+import { connectWebSocket, sendCommand, worldState, lastCommandResult, needCharacter } from './network/WebSocketClient';
 
 export default function App() {
   const [selectedUnit, setSelectedUnit] = createSignal<any>(null);
@@ -104,6 +105,9 @@ export default function App() {
       </Show>
       <Show when={!authenticated()}>
         <LoginScreen onAuth={handleAuth} />
+      </Show>
+      <Show when={authenticated() && needCharacter()}>
+        <CreateCharacterScreen />
       </Show>
     </div>
   );

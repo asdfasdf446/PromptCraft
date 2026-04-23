@@ -143,6 +143,11 @@ type EntityRenderRecord = {
   dying: boolean;
   deathStartedAt?: number;
   fadeMaterials?: Material[];
+  labelPlane?: Mesh;
+  labelTexture?: DynamicTexture;
+  bubblePlane?: Mesh;
+  bubbleTexture?: DynamicTexture;
+  bubbleVisibleUntil?: number;
 };
 
 export default function BabylonScene(props: Props) {
@@ -344,6 +349,82 @@ export default function BabylonScene(props: Props) {
     skyColor: lerpColor(from.skyColor, to.skyColor, t),
   });
 
+  const updateUnitLabels = (record: EntityRenderRecord, unit: UnitState) => {
+    if (unit.kind !== 'player') return;
+
+    if (!record.labelPlane) {
+      record.labelPlane = MeshBuilder.CreatePlane(`label_${unit.id}`, { width: 3, height: 1 }, scene);
+      record.labelPlane.parent = record.root;
+      record.labelPlane.position = new Vector3(0, 3.5, 0);
+      record.labelPlane.billboardMode = Mesh.BILLBOARDMODE_ALL;
+      record.labelTexture = new DynamicTexture(`labelTex_${unit.id}`, { width: 512, height: 128 }, scene);
+      const mat = new StandardMaterial(`labelMat_${unit.id}`, scene);
+      mat.diffuseTexture = record.labelTexture;
+      mat.emissiveColor = new Color3(1, 1, 1);
+      mat.backFaceCulling = false;
+      mat.useAlphaFromDiffuseTexture = true;
+      record.labelPlane.material = mat;
+    }
+
+    const ctx = record.labelTexture!.getContext();
+    ctx.clearRect(0, 0, 512, 128);
+    const accountId = (unit as any).owner_uid || 'Guest';
+    const isOnline = (unit as any).online;
+    
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
+    ctx.roundRect(10, 10, 492, 108, 20);
+    ctx.fill();
+
+    ctx.font = 'bold 36px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillText(accountId.substring(0, 12), 256, 60);
+
+    ctx.font = 'bold 24px monospace';
+    ctx.fillStyle = isOnline ? '#4ade80' : '#94a3b8';
+    ctx.fillText(isOnline ? '● ONLINE' : '○ OFFLINE', 256, 100);
+    record.labelTexture!.update();
+  };
+
+  const showSpeechBubble = (record: EntityRenderRecord, text: string, message: string) => {
+    if (!record.bubblePlane) {
+      record.bubblePlane = MeshBuilder.CreatePlane(`bubble_${record.unitId}`, { width: 4, height: 1.5 }, scene);
+      record.bubblePlane.parent = record.root;
+      record.bubblePlane.position = new Vector3(0, 5, 0);
+      record.bubblePlane.billboardMode = Mesh.BILLBOARDMODE_ALL;
+      record.bubbleTexture = new DynamicTexture(`bubbleTex_${record.unitId}`, { width: 512, height: 192 }, scene);
+      const mat = new StandardMaterial(`bubbleMat_${record.unitId}`, scene);
+      mat.diffuseTexture = record.bubbleTexture;
+      mat.emissiveColor = new Color3(1, 1, 1);
+      mat.backFaceCulling = false;
+      mat.useAlphaFromDiffuseTexture = true;
+      record.bubblePlane.material = mat;
+    }
+
+    record.bubblePlane.isVisible = true;
+    record.bubbleVisibleUntil = Date.now() + 4000;
+
+    const ctx = record.bubbleTexture!.getContext();
+    ctx.clearRect(0, 0, 512, 192);
+    
+    ctx.fillStyle = 'white';
+    ctx.roundRect(10, 10, 492, 172, 30);
+    ctx.fill();
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    ctx.font = 'bold 32px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#1e293b';
+    ctx.fillText(text || '...', 256, 70);
+
+    ctx.font = 'italic 28px monospace';
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(`[${message}]`, 256, 130);
+    record.bubbleTexture!.update();
+  };
+
   const createUnitRecord = (unit: UnitState, root: AbstractMesh, animationGroups: AnimationGroup[] = []) => {
     const descendants = root.getChildMeshes();
     setMeshNameRecursive(root, unit.id);
@@ -371,6 +452,7 @@ export default function BabylonScene(props: Props) {
     if (animationGroups.length > 0) {
       applyIdlePose(record);
     }
+    updateUnitLabels(record, unit);
     return record;
   };
 
@@ -497,6 +579,10 @@ export default function BabylonScene(props: Props) {
 
       const now = Date.now();
       for (const [unitId, record] of unitRecords.entries()) {
+        if (record.bubblePlane && record.bubbleVisibleUntil && now > record.bubbleVisibleUntil) {
+          record.bubblePlane.isVisible = false;
+        }
+
         if (!record.dying || record.deathStartedAt == null || !record.fadeMaterials) continue;
         const elapsed = now - record.deathStartedAt;
         const alpha = Math.max(0, 1 - (elapsed / deathFadeMs));
@@ -711,6 +797,7 @@ export default function BabylonScene(props: Props) {
       } else if (record.animationGroups.length > 0) {
         applyIdlePose(record);
       }
+      updateUnitLabels(record, unit);
       record.prevPosition = { gridX: unit.grid_x, gridY: unit.grid_y, stackLevel: unit.stack_level };
     }
 
@@ -738,6 +825,34 @@ export default function BabylonScene(props: Props) {
 
     if (state.actions && state.actions.length > 0) {
       for (const action of state.actions) {
+        const record = unitRecords.get(action.unit_id);
+        if (record) {
+          // Show speech bubble
+          showSpeechBubble(record, action.text || "", action.message || "");
+
+          // Trigger animation
+          let animFound = false;
+          for (const group of record.animationGroups) {
+            const gName = group.name.toLowerCase();
+            if (gName.includes(action.action.toLowerCase())) {
+              stopAnimationGroups(record.idleGroups);
+              stopAnimationGroups(record.walkGroups);
+              group.start(false, 1.0, 0, group.to, false);
+              animFound = true;
+              break;
+            }
+          }
+          if (!animFound && action.action !== "move") {
+             // Fallback to walk for action if no specific anim found
+             playWalkLoop(record);
+             setTimeout(() => {
+                const latest = unitRecords.get(action.unit_id);
+                if (latest) applyIdlePose(latest);
+             }, 1000);
+          }
+        }
+
+        // Keep the floating icon for location context
         const iconId = `${action.unit_id}_${Date.now()}`;
         const plane = MeshBuilder.CreatePlane(iconId, { width: 1, height: 1 }, scene);
         plane.position = new Vector3(action.target_x, 1.5 + action.target_stack_level * stackHeight, action.target_y);
@@ -761,7 +876,7 @@ export default function BabylonScene(props: Props) {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillStyle = '#333';
-        ctx.fillText('💬', 128, 128);
+        ctx.fillText(action.success ? '✅' : '❌', 128, 128);
         texture.update();
         actionIcons.set(iconId, { plane, startTime: Date.now() });
       }
