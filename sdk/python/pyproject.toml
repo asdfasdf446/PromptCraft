@@ -1,0 +1,10 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "promptcraft"
+version = "0.2.0.dev0"
+description = "Synchronous local-observation client for PromptCraft"
+requires-python = ">=3.10"
+dependencies = ["websocket-client==1.9.2"]
