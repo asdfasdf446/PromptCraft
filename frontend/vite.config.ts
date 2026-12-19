@@ -3,19 +3,19 @@ import solid from 'vite-plugin-solid';
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
-  const port = parseInt(env.PORT || '5173');
-  const backendPort = env.VITE_BACKEND_PORT || '8081';
-
+  const target = `http://${env.VITE_BACKEND_HOST || '127.0.0.1'}:${env.VITE_BACKEND_PORT || '8082'}`;
   return {
     plugins: [solid()],
     server: {
-      host: '0.0.0.0',
-      port: port,
+      host: '127.0.0.1',
+      port: Number(env.PORT || 5173),
       proxy: {
-        '/ws': {
-          target: `ws://localhost:${backendPort}`,
-          ws: true
-        }
+        '/api/': { target, ws: true },
+        '/ws': { target, ws: true },
+        '/login': target,
+        '/register': target,
+        '/guest': target,
+        '/health': target
       }
     }
   };

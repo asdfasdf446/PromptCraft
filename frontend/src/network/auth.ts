@@ -1,144 +1,35 @@
-// Authentication utilities for guest and user login
-
-const envPort = import.meta.env.VITE_BACKEND_PORT;
-const port = envPort || window.location.port || '8081';
-const API_BASE = `${window.location.protocol}//${window.location.hostname}${port ? `:${port}` : ''}`;
-
-export interface AuthResponse {
-  token: string;
+// HTTP and WebSocket always share the same origin, including under the Vite proxy.
+export function uuid(): string {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  // Local-network HTTP browsers may limit randomUUID to secure contexts.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
 }
 
-export interface AuthError {
-  error: string;
-}
-
-/**
- * Generate a UUID v4 (fallback for browsers without crypto.randomUUID)
- */
-function generateUUID(): string {
-  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
-    return crypto.randomUUID();
-  }
-  // Fallback implementation
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
-
-/**
- * Get or create a guest UUID stored in sessionStorage.
- * Guest data is discarded when the tab is closed.
- */
-export function getOrCreateGuestUUID(): string {
-  let guestUUID = sessionStorage.getItem('guestUUID');
-  if (!guestUUID) {
-    guestUUID = generateUUID();
-    sessionStorage.setItem('guestUUID', guestUUID);
-    console.log('[Auth] 🆕 Generated new guest UUID:', guestUUID);
-  } else {
-    console.log('[Auth] ♻️ Reusing existing guest UUID:', guestUUID);
-  }
-  return guestUUID;
-}
-
-/**
- * Get a guest JWT token from the server.
- * Returns the token on success, throws on error.
- */
-export async function getGuestToken(): Promise<string> {
-  const uid = getOrCreateGuestUUID();
-  console.log('[Auth] 🎫 Requesting guest token for UUID:', uid);
-
-  const response = await fetch(`${API_BASE}/guest`, {
+type Mode = 'guest' | 'login' | 'register';
+async function post(path: Mode, body: object) {
+  const response = await fetch('/' + path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ uid })
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(12000)
   });
-
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Guest token request failed: ${response.status} ${errorText}`);
+    if (response.status === 409) throw Error('taken_name');
+    if (response.status === 401 || response.status === 400) throw Error('credentials');
+    throw Error('unavailable');
   }
-
-  const data: AuthResponse = await response.json();
-  console.log('[Auth] ✅ Guest token received');
-  return data.token;
+  return response.json() as Promise<{ token?: string }>;
 }
 
-/**
- * Register a new user account.
- * Returns true on success, throws on error.
- */
-export async function register(username: string, password: string): Promise<void> {
-  console.log('[Auth] 📝 Registering user:', username);
-
-  const response = await fetch(`${API_BASE}/register`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password })
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Registration failed: ${response.status} ${errorText}`);
-  }
-
-  console.log('[Auth] ✅ User registered successfully');
-}
-
-/**
- * Login with username and password.
- * Returns the JWT token on success, throws on error.
- * Token is stored in localStorage for persistence across sessions.
- */
-export async function login(username: string, password: string): Promise<string> {
-  console.log('[Auth] 🔑 Logging in user:', username);
-
-  const response = await fetch(`${API_BASE}/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password })
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Login failed: ${response.status} ${errorText}`);
-  }
-
-  const data: AuthResponse = await response.json();
-  localStorage.setItem('userToken', data.token);
-  console.log('[Auth] ✅ User logged in, token stored');
-  return data.token;
-}
-
-/**
- * Get the stored user token from localStorage, or null if not logged in.
- */
-export function getUserToken(): string | null {
-  return localStorage.getItem('userToken');
-}
-
-/**
- * Logout by clearing the stored user token.
- */
-export function logout(): void {
-  localStorage.removeItem('userToken');
-  console.log('[Auth] 👋 User logged out');
-}
-
-/**
- * Get an auth token for WebSocket connection.
- * Prefers user token if available, falls back to guest token.
- */
-export async function getAuthToken(): Promise<string> {
-  const userToken = getUserToken();
-  if (userToken) {
-    console.log('[Auth] 🔐 Using stored user token');
-    return userToken;
-  }
-
-  console.log('[Auth] 👤 No user token, using guest mode');
-  return await getGuestToken();
+export async function authenticate(mode: Mode, username = '', password = '') {
+  const account = { username: username.trim(), password };
+  if (mode === 'register') await post(mode, account);
+  const { token } = mode === 'guest' ? await post(mode, { uid: uuid() }) : await post('login', account);
+  if (!token) throw Error('unavailable');
+  if (mode !== 'guest') localStorage.setItem('userToken', token);
+  return token;
 }
