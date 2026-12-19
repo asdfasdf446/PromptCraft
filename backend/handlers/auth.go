@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 	"promptcraft/backend/auth"
 	dbpkg "promptcraft/backend/db"
@@ -24,7 +23,7 @@ func RegisterHandler(db *sql.DB) http.HandlerFunc {
 			Username string `json:"username"`
 			Password string `json:"password"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Username == "" || req.Password == "" {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Username) > 72 || req.Password == "" || len(req.Password) > 72 {
 			http.Error(w, "username and password required", http.StatusBadRequest)
 			return
 		}
@@ -51,7 +50,7 @@ func LoginHandler(db *sql.DB, secret []byte) http.HandlerFunc {
 			Username string `json:"username"`
 			Password string `json:"password"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Username == "" || req.Password == "" {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Username) == "" || len(req.Username) > 72 || req.Password == "" || len(req.Password) > 72 {
 			http.Error(w, "username and password required", http.StatusBadRequest)
 			return
 		}
@@ -75,7 +74,7 @@ func LoginHandler(db *sql.DB, secret []byte) http.HandlerFunc {
 	}
 }
 
-func GuestHandler(_ *redis.Client, secret []byte) http.HandlerFunc {
+func GuestHandler(secret []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -92,7 +91,8 @@ func GuestHandler(_ *redis.Client, secret []byte) http.HandlerFunc {
 			http.Error(w, "uid must be a valid UUID", http.StatusBadRequest)
 			return
 		}
-		token, err := auth.IssueToken(req.UID, "guest", 24*time.Hour, secret)
+		// A client UUID is not proof of ownership of an existing guest or account.
+		token, err := auth.IssueToken(uuid.NewString(), "guest", 24*time.Hour, secret)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return

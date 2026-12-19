@@ -1,301 +1,251 @@
+// Package game simulates a single world. The caller owns its update loop.
+// All mutations use simulation time and must be serialized by that caller.
 package game
 
-import "sync"
-
-const (
-	MaxHP             = 10
-	MaxQi             = 10
-	InitialSatiety    = 10
-	MaxSatiety        = 10
-	BiteSatietyGain   = 10
-	NaturalSatietyCost = 1
-)
-
-const MaxActionQueueLength = 10
-
-type UnitKind string
-
-type TileKind string
-
-const (
-	UnitKindPlayer   UnitKind = "player"
-	UnitKindFood     UnitKind = "food"
-	UnitKindObstacle UnitKind = "obstacle"
+import (
+	"maps"
+	"slices"
 )
 
 const (
-	TileKindNormal   TileKind = "normal"
-	TileKindFertile  TileKind = "fertile"
-	TileKindObstacle TileKind = "obstacle"
+	TickRate             = 10
+	GridSize             = 64
+	ChunkSize            = 32
+	Sight                = 12
+	MaxActionQueueLength = 10
+	CarryLimit           = 20
+	MaxHP                = 100
 )
 
-type EnqueueResultCode string
-
-const (
-	EnqueueResultQueued         EnqueueResultCode = "queued"
-	EnqueueResultInvalidCommand EnqueueResultCode = "invalid_command"
-	EnqueueResultQueueFull      EnqueueResultCode = "queue_full"
-	EnqueueResultWrongUnitKind  EnqueueResultCode = "wrong_unit_kind"
-)
-
-type EnqueueResult struct {
-	Accepted    bool
-	Code        EnqueueResultCode
-	QueueLength int
-	QueueLimit  int
+type Point struct {
+	X int `json:"x"`
+	Y int `json:"y"`
 }
 
-type ParsedCommand struct {
-	Kind      string
-	Direction string
-	Target    string
-	Text      string
-	Raw       string
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
+func (p Point) distance(q Point) int { return max(abs(p.X-q.X), abs(p.Y-q.Y)) }
+func (p Point) add(q Point) Point    { return Point{p.X + q.X, p.Y + q.Y} }
+func (p Point) valid() bool          { return p.X >= 0 && p.X < GridSize && p.Y >= 0 && p.Y < GridSize }
 
-func ParseCommand(raw string) (ParsedCommand, bool) {
-	legacy := map[string]ParsedCommand{
-		"move_up":     {Kind: "move", Direction: "north", Raw: raw},
-		"move_down":   {Kind: "move", Direction: "south", Raw: raw},
-		"move_left":   {Kind: "move", Direction: "west", Raw: raw},
-		"move_right":  {Kind: "move", Direction: "east", Raw: raw},
-		"attack_up":   {Kind: "bite", Direction: "north", Raw: raw},
-		"attack_down": {Kind: "bite", Direction: "south", Raw: raw},
-		"attack_left": {Kind: "bite", Direction: "west", Raw: raw},
-		"attack_right": {Kind: "bite", Direction: "east", Raw: raw},
-	}
-	if parsed, ok := legacy[raw]; ok {
-		return parsed, true
-	}
-
-	for _, prefix := range []string{"move", "bite", "carry", "query_state"} {
-		if raw == prefix {
-			if prefix == "query_state" {
-				return ParsedCommand{Kind: prefix, Target: "self", Raw: raw}, true
-			}
-			return ParsedCommand{Kind: prefix, Raw: raw}, true
-		}
-		if len(raw) > len(prefix)+1 && raw[:len(prefix)+1] == prefix+"(" && raw[len(raw)-1] == ')' {
-			parsed := ParsedCommand{Kind: prefix, Raw: raw}
-			args := raw[len(prefix)+1 : len(raw)-1]
-			for _, part := range splitArgs(args) {
-				if len(part) == 0 {
-					continue
-				}
-				kv := splitKeyValue(part)
-				if len(kv) != 2 {
-					// Fallback for simple positional arg if any
-					continue
-				}
-				key, value := kv[0], trimQuotes(kv[1])
-				switch key {
-				case "dir", "direction":
-					parsed.Direction = normalizeDirection(value)
-				case "text":
-					parsed.Text = value
-				case "target":
-					parsed.Target = value
-				}
-			}
-			if parsed.Kind == "query_state" && parsed.Target == "" {
-				parsed.Target = "self"
-			}
-			return parsed, true
-		}
-	}
-
-	return ParsedCommand{}, false
-}
-
-func splitArgs(value string) []string {
-	parts := []string{}
-	current := ""
-	inQuotes := false
-	for i := 0; i < len(value); i++ {
-		ch := value[i]
-		switch ch {
-		case '"':
-			inQuotes = !inQuotes
-			current += string(ch)
-		case ',':
-			if inQuotes {
-				current += string(ch)
-			} else {
-				parts = append(parts, trimSpace(current))
-				current = ""
-			}
-		default:
-			current += string(ch)
-		}
-	}
-	if current != "" {
-		parts = append(parts, trimSpace(current))
-	}
-	return parts
-}
-
-func splitKeyValue(value string) []string {
-	for i := 0; i < len(value); i++ {
-		if value[i] == '=' {
-			return []string{trimSpace(value[:i]), trimSpace(value[i+1:])}
-		}
-	}
-	return []string{trimSpace(value)}
-}
-
-func trimQuotes(value string) string {
-	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-		return value[1 : len(value)-1]
-	}
-	return value
-}
-
-func trimSpace(value string) string {
-	start, end := 0, len(value)
-	for start < end && (value[start] == ' ' || value[start] == '\t' || value[start] == '\n') {
-		start++
-	}
-	for end > start && (value[end-1] == ' ' || value[end-1] == '\t' || value[end-1] == '\n') {
-		end--
-	}
-	return value[start:end]
-}
-
-func normalizeDirection(value string) string {
-	switch value {
-	case "up", "north":
-		return "north"
-	case "down", "south":
-		return "south"
-	case "left", "west":
-		return "west"
-	case "right", "east":
-		return "east"
-	default:
-		return value
-	}
-}
-
-func isQueuedCommand(kind string) bool {
-	return kind == "move" || kind == "bite" || kind == "carry"
+// Only these projections leave the simulation. Save data contains additional
+// private components, including controller IDs and partially executed jobs.
+type Tile struct {
+	GridX int    `json:"grid_x"`
+	GridY int    `json:"grid_y"`
+	Kind  string `json:"kind"`
 }
 
 type Unit struct {
-	ID          string
-	OwnerUID    string
-	Role        string
-	Kind        UnitKind
-	Name        string
-	Model       string
-	GridX       int
-	GridY       int
-	StackLevel  int
-	HP          int
-	Qi          int
-	Satiety     int
-	Attack      int
-	Online      bool
-	ActionQueue []string
-	mu          sync.Mutex
+	Needed     map[string]int `json:"needed,omitempty"`
+	ID         string         `json:"id"`
+	GridX      int            `json:"grid_x"`
+	GridY      int            `json:"grid_y"`
+	StackLevel int            `json:"stack_level"`
+	Name       string         `json:"name"`
+	Model      string         `json:"model"`
+	Kind       string         `json:"kind"`
+	HP         int            `json:"hp"`
+	Online     bool           `json:"online,omitempty"`
+	Owned      bool           `json:"owned,omitempty"`
+	// Empty owned containers need {}. Omit uninspectable inventories.
+	Inventory map[string]int `json:"inventory,omitzero"`
+	*Personal
 }
 
-func NewPlayerUnit(id, ownerUID, role, name, model string, gridX, gridY, stackLevel int) *Unit {
-	return &Unit{
-		ID:          id,
-		OwnerUID:    ownerUID,
-		Role:        role,
-		Kind:        UnitKindPlayer,
-		Name:        name,
-		Model:       model,
-		GridX:       gridX,
-		GridY:       gridY,
-		StackLevel:  stackLevel,
-		HP:          MaxHP,
-		Qi:          MaxQi,
-		Satiety:     InitialSatiety,
-		Attack:      1,
-		Online:      true,
-		ActionQueue: []string{},
+type Personal struct {
+	Quota       *int     `json:"quota,omitempty"`
+	Automatic   bool     `json:"automatic,omitempty"`
+	Remaining   int      `json:"remaining,omitempty"`
+	Apples      int      `json:"apples"`
+	Satiety     int      `json:"satiety"`
+	Water       int      `json:"water"`
+	Stamina     int      `json:"stamina"`
+	Weight      float64  `json:"weight"`
+	Capacity    int      `json:"capacity"`
+	Auto        string   `json:"auto"`
+	Paused      bool     `json:"paused"`
+	ActionQueue []string `json:"action_queue"`
+	Progress    float64  `json:"progress,omitempty"`
+	Path        []Point  `json:"path,omitempty"`
+	Home        *Point   `json:"home,omitempty"`
+	Completed   []string `json:"completed"`
+	Equipment   string   `json:"equipment,omitempty"`
+}
+
+type Action struct {
+	UnitID    string `json:"unit_id"`
+	RequestID string `json:"request_id,omitempty"`
+	Action    string `json:"action"`
+	X         int    `json:"x"`
+	Y         int    `json:"y"`
+	TargetX   int    `json:"target_x"`
+	TargetY   int    `json:"target_y"`
+	Success   bool   `json:"success"`
+	Text      string `json:"text,omitempty"`
+	Message   string `json:"message"`
+}
+type Death struct {
+	UnitID string `json:"unit_id"`
+	Kind   string `json:"kind"`
+	GridX  int    `json:"grid_x"`
+	GridY  int    `json:"grid_y"`
+	Cause  string `json:"cause"`
+}
+type View struct {
+	Tick    int64    `json:"tick"`
+	Size    int      `json:"size"`
+	Tiles   []Tile   `json:"tiles"`
+	Units   []Unit   `json:"units"`
+	Actions []Action `json:"actions"`
+	Deaths  []Death  `json:"deaths"`
+}
+
+// Entity data is compact for passive resources. Active bodies alone have a
+// separate state machine. Persisted entity IDs never depend on memory addresses.
+type entity struct {
+	Stock     int            `json:",omitempty"`
+	Needed    map[string]int `json:",omitempty"`
+	ID        string
+	Kind      string
+	Pos       Point
+	HP        int
+	Owner     string         `json:",omitempty"`
+	Inventory map[string]int `json:",omitempty"`
+	ReadyAt   int64          `json:",omitempty"`
+	Body      *actor         `json:",omitempty"`
+}
+
+type actor struct {
+	Quota          *int
+	Recent         []string
+	Delivery       bool
+	ProtectedUntil int64
+	Apples         int
+	Name           string
+	Model          string
+	Role           string
+	Online         bool
+	Satiety        int
+	Water          int
+	Stamina        int
+	Equipment      string
+	Home           *Point
+	Chest          *Point
+	Auto           string
+	Paused         bool
+	Completed      []string
+	Tasks          []job
+	// Each bit represents one discovered column in the row's terrain.
+	Known [GridSize]uint64
+}
+
+func (b *actor) mark(key string) {
+	if !slices.Contains(b.Completed, key) {
+		b.Completed = append(b.Completed, key)
 	}
 }
-
-func NewFoodUnit(id string, gridX, gridY, stackLevel int, model string) *Unit {
-	return &Unit{
-		ID:         id,
-		Kind:       UnitKindFood,
-		Name:       "Food",
-		Model:      model,
-		GridX:      gridX,
-		GridY:      gridY,
-		StackLevel: stackLevel,
-		HP:         3,
-		Attack:     0,
+func (e *entity) project(private bool) Unit {
+	u := Unit{Needed: maps.Clone(e.Needed), ID: e.ID, Kind: e.Kind, Name: e.Kind, GridX: e.Pos.X, GridY: e.Pos.Y, HP: e.HP}
+	if private && e.Kind != "player" {
+		u.Owned = true
 	}
-}
-
-func NewObstacleUnit(id string, gridX, gridY, stackLevel int) *Unit {
-	return &Unit{
-		ID:         id,
-		Kind:       UnitKindObstacle,
-		Name:       "Obstacle",
-		Model:      "",
-		GridX:      gridX,
-		GridY:      gridY,
-		StackLevel: stackLevel,
-		HP:         1000,
-		Attack:     0,
-	}
-}
-
-func (u *Unit) CanReceiveCommands() bool {
-	return u.Kind == UnitKindPlayer
-}
-
-func (u *Unit) CanMove() bool {
-	return u.Kind == UnitKindPlayer
-}
-
-func (u *Unit) CanAttack() bool {
-	return u.Kind == UnitKindPlayer
-}
-
-func (u *Unit) EnqueueCommand(cmd string) EnqueueResult {
-	if !u.CanReceiveCommands() {
-		return EnqueueResult{
-			Accepted:    false,
-			Code:        EnqueueResultWrongUnitKind,
-			QueueLength: len(u.ActionQueue),
-			QueueLimit:  MaxActionQueueLength,
+	if private && (e.Kind == "chest" || e.Kind == "player") {
+		u.Inventory = maps.Clone(e.Inventory)
+		if u.Inventory == nil {
+			u.Inventory = map[string]int{}
 		}
 	}
+	if e.Kind != "player" {
+		return u
+	}
+	b := e.Body
+	u.Name = b.Name
+	u.Model = b.Model
+	u.Online = b.Online
+	if private {
+		p := &Personal{
+			Satiety: b.Satiety, Water: b.Water, Stamina: b.Stamina, Auto: b.Auto, Equipment: b.Equipment,
+			Completed: append([]string{}, b.Completed...), ActionQueue: make([]string, 0, len(b.Tasks)),
+			Apples: b.Apples, Weight: weight(e.Inventory), Capacity: CarryLimit, Paused: b.Paused,
+		}
+		if b.Quota != nil {
+			n := *b.Quota
+			p.Quota = &n
+		}
+		if b.Home != nil {
+			h := *b.Home
+			p.Home = &h
+		}
+		for _, t := range b.Tasks {
+			p.ActionQueue = append(p.ActionQueue, t.Raw)
+		}
+		if len(b.Tasks) > 0 {
+			t := b.Tasks[0]
+			p.Automatic = t.Automatic
+			p.Path = slices.Clone(t.Route)
+			if t.Duration > 0 {
+				p.Progress = float64(t.Elapsed) / float64(t.Duration)
+			}
+		}
+		u.Personal = p
+	}
+	return u
+}
 
-	_, ok := ParseCommand(cmd)
-	if !ok {
-		return EnqueueResult{
-			Accepted:    false,
-			Code:        EnqueueResultInvalidCommand,
-			QueueLength: len(u.ActionQueue),
-			QueueLimit:  MaxActionQueueLength,
+// Restrict the projection before encoding. Neither task metadata nor social
+// identifiers are sent to other players. A vanished unit need not have died.
+func (w *World) View(id string) View {
+	v := View{Tick: w.Tick, Size: GridSize}
+	me := w.Entities[id]
+	if me == nil || me.Kind != "player" {
+		return v
+	}
+	r := me.Pos
+	v.Tiles = make([]Tile, 0, (2*Sight+1)*(2*Sight+1))
+	v.Units = make([]Unit, 0, cap(v.Tiles)/5)
+	for y := max(0, r.Y-Sight); y <= min(GridSize-1, r.Y+Sight); y++ {
+		for x := max(0, r.X-Sight); x <= min(GridSize-1, r.X+Sight); x++ {
+			p := Point{x, y}
+			v.Tiles = append(v.Tiles, Tile{x, y, w.tile(p)})
+			if e := w.grid[y][x]; e != nil {
+				u := e.project(me.Owner == e.Owner)
+				if e == me && len(e.Body.Tasks) > 0 {
+					u.Remaining = w.remaining(e, e.Body.Tasks[0])
+				}
+				v.Units = append(v.Units, u)
+			}
 		}
 	}
-
-	u.mu.Lock()
-	defer u.mu.Unlock()
-
-	if len(u.ActionQueue) >= MaxActionQueueLength {
-		return EnqueueResult{
-			Accepted:    false,
-			Code:        EnqueueResultQueueFull,
-			QueueLength: len(u.ActionQueue),
-			QueueLimit:  MaxActionQueueLength,
+	for _, a := range w.Actions {
+		if a.UnitID == id {
+			v.Actions = append(v.Actions, a)
+			continue
+		}
+		if r.distance(Point{a.X, a.Y}) > Sight || r.distance(Point{a.TargetX, a.TargetY}) > Sight {
+			continue
+		}
+		if !a.Success || !publicAction(a.Action) {
+			continue
+		}
+		a.RequestID = ""
+		v.Actions = append(v.Actions, a)
+	}
+	for _, d := range w.Deaths {
+		if r.distance(Point{d.GridX, d.GridY}) <= Sight {
+			v.Deaths = append(v.Deaths, d)
 		}
 	}
-
-	u.ActionQueue = append(u.ActionQueue, cmd)
-	return EnqueueResult{
-		Accepted:    true,
-		Code:        EnqueueResultQueued,
-		QueueLength: len(u.ActionQueue),
-		QueueLimit:  MaxActionQueueLength,
+	return v
+}
+func publicAction(action string) bool {
+	switch action {
+	case "move", "attack", "build", "plan", "contribute", "dismantle", "gather", "eat", "drink", "drop", "interact":
+		return true
 	}
+	return false
 }

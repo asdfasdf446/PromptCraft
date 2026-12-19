@@ -27,16 +27,16 @@ func IssueToken(uid, role string, expiry time.Duration, secret []byte) (string, 
 
 func ValidateClaims(tokenStr string, secret []byte) (*Claims, error) {
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		if t.Method != jwt.SigningMethodHS256 {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return secret, nil
-	})
+	}, jwt.WithExpirationRequired())
 	if err != nil {
 		return nil, err
 	}
 	claims, ok := token.Claims.(*Claims)
-	if !ok || !token.Valid {
+	if !ok || !token.Valid || claims.UID == "" || (claims.Role != "guest" && claims.Role != "user") {
 		return nil, fmt.Errorf("invalid token")
 	}
 	return claims, nil
