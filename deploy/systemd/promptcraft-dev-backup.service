@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up the PromptCraft development world
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/promptcraft-dev
+ExecStart=/usr/bin/python3 current/world_backup.py rotate data/world.db backups
+NoNewPrivileges=true
+UMask=0077

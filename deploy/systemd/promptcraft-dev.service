@@ -1,0 +1,21 @@
+[Unit]
+Description=PromptCraft first playable development world
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/promptcraft-dev
+EnvironmentFile=%h/.config/promptcraft-dev/server.env
+Environment=DB_PATH=data/world.db
+Environment=STATIC_DIR=current/dist
+ExecStart=%h/.local/share/promptcraft-dev/current/promptcraft
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target
